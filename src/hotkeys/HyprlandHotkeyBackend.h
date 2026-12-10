@@ -15,6 +15,7 @@ public:
 
 private:
     bool active_ = false;
+    bool luaBind_ = false; // Registered through the Lua API (Hyprland >= 0.55)
     Callback callback_;
     QString boundModifiers_; // Stores the modifier string for unbind
     QString boundKey_;       // Stores the key string for unbind

@@ -55,6 +55,24 @@ QString toHyprlandKey(int key)
     return keyName;
 }
 
+/// Escapes a string for use inside a Lua double-quoted string literal.
+QString toLuaString(QString value)
+{
+    value.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+    value.replace(QLatin1Char('"'), QStringLiteral("\\\""));
+    return value;
+}
+
+/// Builds the key string used by the Hyprland Lua API, e.g. "SUPER + SHIFT + F8".
+QString toLuaKey(const QString& modifiers, const QString& key)
+{
+    const QStringList parts = modifiers.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    if (parts.isEmpty()) {
+        return key;
+    }
+    return parts.join(QStringLiteral(" + ")) + QStringLiteral(" + ") + key;
+}
+
 bool runHyprctl(const QStringList& args, QString* errorOut = nullptr)
 {
     QProcess proc;
@@ -75,14 +93,23 @@ bool runHyprctl(const QStringList& args, QString* errorOut = nullptr)
     }
     proc.waitForFinished(5000);
 
-    if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
+    const QString out = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+    const QString err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+
+    // hyprctl exits with code 0 even when the request was rejected (for example
+    // "unknown request" when using `keyword` on a Lua config), so the reply
+    // text is the only reliable success indicator.
+    if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0
+        && out.compare(QStringLiteral("ok"), Qt::CaseInsensitive) == 0) {
         return true;
     }
 
-    const QString err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
-    qCWarning(lcHyprlandHotkey) << "hyprctl failed. Args:" << args << "Error:" << err;
+    const QString message = !err.isEmpty() ? err
+                            : out.isEmpty() ? QStringLiteral("hyprctl did not reply")
+                                            : out;
+    qCWarning(lcHyprlandHotkey) << "hyprctl failed. Args:" << args << "Reply:" << message;
     if (errorOut) {
-        *errorOut = err;
+        *errorOut = message;
     }
     return false;
 }
@@ -124,11 +151,29 @@ bool HyprlandHotkeyBackend::start(const Hotkey& hotkey, Callback callback, const
     // hyprctl keyword bind "MODS, KEY, exec, COMMAND"
     // Format: modifiers, key, dispatcher, params
     const QString encodedActivationId = QString::fromLatin1(QUrl::toPercentEncoding(activationId));
-    const QString bindValue = QStringLiteral("%1, %2, exec, %3 --toggle-id \"%4\"")
-                                  .arg(modStr, keyStr, exe, encodedActivationId);
+    const QString command = QStringLiteral("%1 --toggle-id \"%2\"").arg(exe, encodedActivationId);
+    const QString bindValue = QStringLiteral("%1, %2, exec, %3").arg(modStr, keyStr, command);
 
     QString hyprError;
-    if (!runHyprctl({ QStringLiteral("keyword"), QStringLiteral("bind"), bindValue }, &hyprError)) {
+    if (runHyprctl({ QStringLiteral("keyword"), QStringLiteral("bind"), bindValue }, &hyprError)) {
+        active_ = true;
+        luaBind_ = false;
+        boundModifiers_ = modStr;
+        boundKey_ = keyStr;
+        qCInfo(lcHyprlandHotkey) << "Registered Hyprland keybinding:" << modStr << "+" << keyStr;
+        return true;
+    }
+
+    // Hyprland >= 0.55 with a Lua config provider ignores `keyword bind`
+    // (it replies "unknown request"). Register through the Lua API instead.
+    // Keep the returned handle so stop() can unbind exactly this bind instead
+    // of every bind that shares the same key.
+    const QString luaKey = toLuaKey(modStr, keyStr);
+    const QString luaBind =
+        QStringLiteral("_omniclicker_binds = _omniclicker_binds or {}; "
+                       "_omniclicker_binds[\"%1\"] = hl.bind(\"%1\", hl.dsp.exec_cmd(\"%2\"))")
+            .arg(toLuaString(luaKey), toLuaString(command));
+    if (!runHyprctl({ QStringLiteral("eval"), luaBind }, &hyprError)) {
         if (error) {
             *error = QStringLiteral("Failed to register Hyprland keybinding via hyprctl: %1").arg(hyprError);
         }
@@ -136,9 +181,10 @@ bool HyprlandHotkeyBackend::start(const Hotkey& hotkey, Callback callback, const
     }
 
     active_ = true;
+    luaBind_ = true;
     boundModifiers_ = modStr;
     boundKey_ = keyStr;
-    qCInfo(lcHyprlandHotkey) << "Registered Hyprland keybinding:" << modStr << "+" << keyStr;
+    qCInfo(lcHyprlandHotkey) << "Registered Hyprland keybinding:" << luaKey;
     return true;
 }
 
@@ -151,10 +197,22 @@ void HyprlandHotkeyBackend::stop()
     active_ = false;
 
     if (!boundKey_.isEmpty()) {
-        // hyprctl keyword unbind "MODS, KEY"
-        const QString unbindValue = QStringLiteral("%1, %2").arg(boundModifiers_, boundKey_);
-        runHyprctl({ QStringLiteral("keyword"), QStringLiteral("unbind"), unbindValue });
-        qCInfo(lcHyprlandHotkey) << "Unregistered Hyprland keybinding:" << boundModifiers_ << "+" << boundKey_;
+        if (luaBind_) {
+            const QString luaKey = toLuaKey(boundModifiers_, boundKey_);
+            const QString escapedKey = toLuaString(luaKey);
+            runHyprctl({ QStringLiteral("eval"),
+                         QStringLiteral("if _omniclicker_binds and _omniclicker_binds[\"%1\"] then "
+                                        "_omniclicker_binds[\"%1\"]:unbind(); "
+                                        "_omniclicker_binds[\"%1\"] = nil end")
+                             .arg(escapedKey) });
+            qCInfo(lcHyprlandHotkey) << "Unregistered Hyprland keybinding:" << luaKey;
+        } else {
+            // hyprctl keyword unbind "MODS, KEY"
+            const QString unbindValue = QStringLiteral("%1, %2").arg(boundModifiers_, boundKey_);
+            runHyprctl({ QStringLiteral("keyword"), QStringLiteral("unbind"), unbindValue });
+            qCInfo(lcHyprlandHotkey) << "Unregistered Hyprland keybinding:" << boundModifiers_ << "+" << boundKey_;
+        }
+        luaBind_ = false;
         boundModifiers_.clear();
         boundKey_.clear();
     }
