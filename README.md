@@ -55,6 +55,7 @@ You need:
 * X11 libraries
 * libXtst
 * layer-shell-qt
+* uinput Linux module
 
 On **Debian / Ubuntu** based distributions:
 
@@ -94,6 +95,9 @@ Clone the repository:
 git clone https://github.com/limonyx/omniclicker.git
 cd omniclicker
 ```
+
+Ensure that you have uinput module built for your Linux kernel
+(If you don't know what that means, it is likely you do not have to check if uinput is enabled)
 
 Configure and build:
 
